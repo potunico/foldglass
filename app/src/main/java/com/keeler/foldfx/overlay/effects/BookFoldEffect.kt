@@ -43,7 +43,7 @@ class BookFoldEffect : FoldEffect {
     private val edgeShader: Shader by lazy {
         LinearGradient(
             -1f, 0f, 1f, 0f,
-            intArrayOf(0x00000000, 0x9AFFFFFF, 0x00000000),
+            intArrayOf(0x00000000, 0x9AFFFFFF.toInt(), 0x00000000),
             floatArrayOf(0f, 0.5f, 1f),
             Shader.TileMode.CLAMP,
         )
