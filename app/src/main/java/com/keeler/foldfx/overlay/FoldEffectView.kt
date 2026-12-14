@@ -11,6 +11,7 @@ class FoldEffectView(context: Context) : View(context) {
 
     var effect: FoldEffect? = null
     var intensity: Float = 1f
+    var isCover: Boolean = false
 
     var progress: Float = 0f
         set(value) {
@@ -31,7 +32,7 @@ class FoldEffectView(context: Context) : View(context) {
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        effect?.render(canvas, progress, width, height, intensity)
+        effect?.render(canvas, progress, width, height, intensity, isCover)
     }
 
     companion object {

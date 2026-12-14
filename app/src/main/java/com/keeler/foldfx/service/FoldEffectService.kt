@@ -80,7 +80,9 @@ class FoldEffectService : Service() {
             combine(hinge.angle, _manualAngle) { sensorAngle, manualAngle ->
                 manualAngle ?: sensorAngle
             }.collect { angle ->
-                overlays.setTargetProgress(angleToProgress(angle))
+                // 推送原始角度，由覆盖层按内外屏各自换算进度。
+                // 外屏在小角度就熄灭，必须用它自己的曲线才能接住展开瞬间。
+                overlays.setHingeAngle(angle)
             }
         }
         return START_STICKY
@@ -95,24 +97,6 @@ class FoldEffectService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
-
-    /**
-     * 把铰链角度映射成 0..1 的开合进度。
-     *
-     * 两端各留死区：真实传感器在完全合盖/展平时会停在 0°/180° 附近几度抖动，
-     * 没有死区的话覆盖层会永远淡淡地挂着。smoothstep 让两端柔和、中段线性。
-     *
-     * 峰值放在 100°（而非 90°），让毛玻璃在开合中段停留更久 ——
-     * 外屏切到内屏的那一下（约 10°~30°）不会过早失去效果。
-     */
-    private fun angleToProgress(angle: Float?): Float {
-        if (angle == null) return 0f
-        val a = angle.coerceIn(0f, 180f)
-        val opening = ((a - EDGE_DEG) / (PEAK_DEG - EDGE_DEG)).coerceIn(0f, 1f)
-        val closing = ((180f - EDGE_DEG - a) / (180f - EDGE_DEG - PEAK_DEG)).coerceIn(0f, 1f)
-        val raw = minOf(opening, closing)
-        return raw * raw * (3f - 2f * raw)
-    }
 
     private fun createChannel() {
         getSystemService(NotificationManager::class.java).createNotificationChannel(
@@ -146,8 +130,6 @@ class FoldEffectService : Service() {
         const val ACTION_REFRESH = "com.keeler.foldfx.action.REFRESH"
         private const val CHANNEL_ID = "foldfx_status"
         private const val NOTIFICATION_ID = 1001
-        private const val EDGE_DEG = 4f
-        private const val PEAK_DEG = 100f
 
         /** 手动角度覆盖：null 表示使用真实传感器；非空值（0..180）由调试滑块写入。 */
         private val _manualAngle = kotlinx.coroutines.flow.MutableStateFlow<Float?>(null)

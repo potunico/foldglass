@@ -12,7 +12,7 @@ import android.graphics.Canvas
 interface FoldEffect {
     val id: String
     val displayName: String
-    fun render(canvas: Canvas, progress: Float, width: Int, height: Int, intensity: Float)
+    fun render(canvas: Canvas, progress: Float, width: Int, height: Int, intensity: Float, isCover: Boolean = false)
 
     companion object {
         /**

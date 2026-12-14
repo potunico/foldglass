@@ -16,21 +16,18 @@ import kotlin.math.abs
 import kotlin.math.exp
 
 /**
- * Owns the system-overlay windows ([WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY])
- * on every display that is currently on.
+ * 管理每一块点亮屏幕上的透明覆盖层（TYPE_APPLICATION_OVERLAY）。
  *
- * The blur is done by the compositor: [WindowManager.LayoutParams.setBlurBehindRadius]
- * blurs whatever is behind our (transparent) window, driven by fold progress.
- * If the device reports cross-window blur unavailable (GPU limits, battery
- * saver, ...), we degrade to the effect's own scrim with no blur.
+ * 关键修复（X Fold3 外屏无动画）：
+ * 旧版所有屏幕共用一个「中间角度峰值」进度——外屏在展开到约 30° 就熄灭，
+ * 那时进度还接近 0，覆盖层根本来不及附上，所以小屏完全看不到效果。
+ * 现在按屏幕宽高比识别内屏/外屏，各自维护 target/rendered 进度与缓动：
+ *  - 外屏(cover)：角度 8°起、20°达峰值、50°前保持、70°后回落，赶在外屏熄灭前画满；
+ *  - 内屏(main) ：保持中间态峰值（0°/180° 归零，约 95° 最强）。
  *
- * Render pipeline: the sensor writes [targetProgress] at sensor rate; a
- * [Choreographer] loop eases [renderedProgress] toward it with a time-based
- * exponential ease, so 5° sensor steps become buttery motion on any refresh
- * rate — and the loop parks itself at rest, costing nothing when settled.
- * Blur radius pushes are quantized because each one is a WindowManager IPC +
- * SurfaceFlinger recompute; the cheap GPU-local scrim/sweep carries the fine
- * motion between pushes.
+ * 模糊由系统合成器完成（setBlurBehindRadius）；不支持跨窗口模糊的设备降级为
+ * 效果自身的压暗/高光。渲染经 Choreographer 逐帧缓动，60/90/120Hz 自适应，
+ * 静止后自动停车不耗电。
  */
 class FoldOverlayManager(private val appContext: Context) {
 
@@ -43,11 +40,18 @@ class FoldOverlayManager(private val appContext: Context) {
         val windowManager: WindowManager,
         val view: FoldEffectView,
         val params: WindowManager.LayoutParams,
+        val isCover: Boolean,
         var lastRadius: Int = -1,
+        var target: Float = 0f,
+        var rendered: Float = 0f,
+        var lastFrameNanos: Long = 0L,
     )
 
     /** displayId -> overlay */
     private val overlays = mutableMapOf<Int, AttachedOverlay>()
+
+    /** 最近一次铰链角度（原始度数），新屏幕接入时立刻据此算进度。 */
+    private var hingeAngle: Float? = null
 
     var activeEffect: FoldEffect = EffectCatalog.all.first()
         private set
@@ -55,27 +59,18 @@ class FoldOverlayManager(private val appContext: Context) {
         set(value) {
             if (value == field) return
             field = value
-            // Same invalidate reasoning as setEffectId: converged views
-            // don't redraw on their own.
             overlays.values.forEach { it.view.invalidate() }
         }
 
-    /** Blur radius in px at full progress; density-scaled, the system may clamp it. */
+    /** 满进度时的模糊半径（px），随密度缩放，系统可能 clamp。 */
     val maxBlurRadiusPx: Int =
         (BLUR_RADIUS_DP * appContext.resources.displayMetrics.density).toInt()
 
     private var blurSupported: Boolean = true
-
-    /** Latest target from the sensor; eased toward [renderedProgress] on vsync. */
-    private var targetProgress = 0f
-    private var renderedProgress = 0f
-    private var lastFrameNanos = 0L
     private var frameCallbackScheduled = false
 
     private val displayListener = object : DisplayManager.DisplayListener {
         override fun onDisplayAdded(displayId: Int) {
-            // Let the newly-on display draw its first frame before we blur
-            // over it; otherwise the effect opens over black.
             mainHandler.postDelayed({
                 displayManager.getDisplay(displayId)?.let { maybeAttach(it) }
             }, DISPLAY_SETTLE_DELAY_MS)
@@ -84,12 +79,9 @@ class FoldOverlayManager(private val appContext: Context) {
         override fun onDisplayRemoved(displayId: Int) = detach(displayId)
 
         override fun onDisplayChanged(displayId: Int) {
-            // A display can power on/off with no hinge motion (no sensor
-            // events), e.g. pressing power while held half-open: keep overlay
-            // membership in sync with the actual display state.
             val display = displayManager.getDisplay(displayId) ?: return
             if (display.state == Display.STATE_ON) {
-                if (targetProgress > ATTACH_THRESHOLD) maybeAttach(display)
+                if (targetFor(display) > ATTACH_THRESHOLD) maybeAttach(display)
             } else {
                 detach(displayId)
             }
@@ -101,42 +93,49 @@ class FoldOverlayManager(private val appContext: Context) {
     private val frameCallback = object : Choreographer.FrameCallback {
         override fun doFrame(frameTimeNanos: Long) {
             frameCallbackScheduled = false
-            val dt = if (lastFrameNanos == 0L) {
-                1f / 60f
-            } else {
-                ((frameTimeNanos - lastFrameNanos) / 1e9f).coerceIn(0f, 0.1f)
-            }
-            lastFrameNanos = frameTimeNanos
 
-            // Time-based exponential ease: frame-rate independent, correct on
-            // 60/90/120 Hz alike. TAU ~90ms tracks a fast fold with no lag feel.
-            val alpha = 1f - exp(-dt / EASE_TAU_SEC)
-            renderedProgress += (targetProgress - renderedProgress) * alpha
-            if (abs(targetProgress - renderedProgress) < SETTLE_EPSILON) {
-                renderedProgress = targetProgress
-            }
-            pushToOverlays()
+            for ((id, overlay) in overlays) {
+                val dt = if (overlay.lastFrameNanos == 0L) {
+                    1f / 60f
+                } else {
+                    ((frameTimeNanos - overlay.lastFrameNanos) / 1e9f).coerceIn(0f, 0.1f)
+                }
+                overlay.lastFrameNanos = frameTimeNanos
 
-            // Release only once the *eased* value settles: detaching on the
-            // raw sensor target would pop the effect off mid-fade on fast folds.
-            if (targetProgress <= DETACH_THRESHOLD && renderedProgress <= DETACH_THRESHOLD) {
-                for (id in overlays.keys.toList()) detach(id)
-                renderedProgress = 0f
-                targetProgress = 0f
+                val alpha = 1f - exp(-dt / EASE_TAU_SEC)
+                overlay.rendered += (overlay.target - overlay.rendered) * alpha
+                if (abs(overlay.target - overlay.rendered) < SETTLE_EPSILON) {
+                    overlay.rendered = overlay.target
+                }
+
+                overlay.view.progress = overlay.rendered
+                val radius = if (blurSupported) {
+                    (overlay.rendered * maxBlurRadiusPx * intensity).toInt()
+                } else 0
+                val quantized = quantizeRadius(radius)
+                if (overlay.lastRadius != quantized) {
+                    overlay.lastRadius = quantized
+                    overlay.params.setBlurBehindRadius(quantized)
+                    val ok = runCatching {
+                        overlay.windowManager.updateViewLayout(overlay.view, overlay.params)
+                    }.isSuccess
+                    if (!ok) {
+                        detach(id)
+                        continue
+                    }
+                }
+
+                if (overlay.target <= DETACH_THRESHOLD && overlay.rendered <= DETACH_THRESHOLD) {
+                    detach(id)
+                }
             }
 
-            if (renderedProgress != targetProgress || overlays.isNotEmpty()) {
-                scheduleFrame()
-            } else {
-                lastFrameNanos = 0L // parked: zero cost at rest
-            }
+            if (overlays.isNotEmpty()) scheduleFrame()
         }
     }
 
     fun start() {
-        targetProgress = 0f
-        renderedProgress = 0f
-        lastFrameNanos = 0L
+        hingeAngle = null
         displayManager.registerDisplayListener(displayListener, mainHandler)
         windowManager().addCrossWindowBlurEnabledListener(blurListener)
     }
@@ -148,36 +147,40 @@ class FoldOverlayManager(private val appContext: Context) {
         displayManager.unregisterDisplayListener(displayListener)
         runCatching { windowManager().removeCrossWindowBlurEnabledListener(blurListener) }
         for (id in overlays.keys.toList()) detach(id)
-        targetProgress = 0f
-        renderedProgress = 0f
     }
 
     fun setEffectId(id: String) {
         EffectCatalog.all.firstOrNull { it.id == id }?.let {
             if (it == activeEffect) return
             activeEffect = it
-            // Invalidate: attached views may be converged (e.g. phone held
-            // half-open) and wouldn't otherwise redraw on a settings change.
             overlays.values.forEach { o -> o.view.effect = it; o.view.invalidate() }
         }
     }
 
     /**
-     * progress: 0 = settled (closed or flat), 1 = mid-fold. Cheap: records the
-     * target and manages overlay lifetime. Actual rendering happens on the
-     * Choreographer loop.
-     *
-     * Sub-attach targets snap to zero: without the snap, a target parked
-     * between the detach (0.012) and attach (0.03) thresholds could never
-     * satisfy either condition — spinning the Choreographer forever and/or
-     * leaving a faint overlay stuck. The eased value still gives the smooth
-     * fade-out; release detaches once it settles below 0.012.
+     * 接收原始铰链角度，按屏幕类型分别换算进度。
+     * 外屏用「早峰值」曲线接住展开瞬间；内屏用「中间态峰值」曲线。
      */
+    fun setHingeAngle(angle: Float?) {
+        hingeAngle = angle
+        for (display in displayManager.displays) {
+            if (display.state != Display.STATE_ON) continue
+            val target = targetFor(display)
+            val existing = overlays[display.displayId]
+            if (existing != null) {
+                existing.target = if (target > ATTACH_THRESHOLD) target else 0f
+            } else if (target > ATTACH_THRESHOLD) {
+                maybeAttach(display)
+            }
+        }
+        scheduleFrame()
+    }
+
+    /** 兼容旧调用：外部若直接给进度，只作用于内屏。 */
     fun setTargetProgress(progress: Float) {
-        targetProgress = if (progress > ATTACH_THRESHOLD) progress else 0f
-        if (targetProgress > ATTACH_THRESHOLD) {
-            for (display in displayManager.displays) {
-                if (display.state == Display.STATE_ON) maybeAttach(display)
+        for (overlay in overlays.values) {
+            if (!overlay.isCover) {
+                overlay.target = if (progress > ATTACH_THRESHOLD) progress else 0f
             }
         }
         scheduleFrame()
@@ -190,53 +193,64 @@ class FoldOverlayManager(private val appContext: Context) {
         }
     }
 
-    /** Sub-6px blur steps are invisible; each push is a WindowManager IPC. */
     private fun quantizeRadius(raw: Int) = raw - (raw % BLUR_QUANTUM_PX)
-
-    /** Pushes eased progress to views and the quantized blur radius. */
-    private fun pushToOverlays() {
-        for ((id, overlay) in overlays) {
-            // effect/intensity are set at attach and on settings change;
-            // only progress is pushed per frame (and only invalidates on
-            // real change, see FoldEffectView).
-            overlay.view.progress = renderedProgress
-            val radius = if (blurSupported) {
-                (renderedProgress * maxBlurRadiusPx * intensity).toInt()
-            } else {
-                0
-            }
-            val quantized = quantizeRadius(radius)
-            if (overlay.lastRadius != quantized) {
-                overlay.lastRadius = quantized
-                overlay.params.setBlurBehindRadius(quantized)
-                // The overlay permission can be revoked mid-fold, tearing our
-                // windows down out from under us: never let the frame
-                // callback die on it.
-                val ok = runCatching {
-                    overlay.windowManager.updateViewLayout(overlay.view, overlay.params)
-                }.isSuccess
-                if (!ok) {
-                    detach(id)
-                    break // map mutated; remaining overlays resume next frame
-                }
-            }
-        }
-    }
 
     private fun windowManager(): WindowManager =
         appContext.getSystemService(WindowManager::class.java)
 
+    /**
+     * 判断外屏：用屏幕最短边的 dp 宽度。X Fold3 外屏宽约 412dp，内屏约 700dp+。
+     * 比宽高比可靠——外屏竖持时宽高比 <1，横持时 >1.8，会误判。
+     */
+    private fun isCoverScreen(display: Display): Boolean {
+        val metrics = android.util.DisplayMetrics()
+        display.getRealMetrics(metrics)
+        val shortestDp = minOf(metrics.widthPixels, metrics.heightPixels) / metrics.density
+        return shortestDp < COVER_SHORT_EDGE_DP
+    }
+
+    private fun targetFor(display: Display): Float =
+        progressFor(hingeAngle, isCoverScreen(display))
+
+    /**
+     * 角度 -> 进度。
+     * 外屏早峰值：8°起、20°满、50°保持、70°归零——外屏通常在这个区间熄灭，
+     * 正好赶在熄灭前把毛玻璃画满，解决「小屏展开时没有动画」。
+     * 内屏中间态：两端死区 4°，95° 峰值。
+     */
+    private fun progressFor(angle: Float?, isCover: Boolean): Float {
+        if (angle == null) return 0f
+        val a = angle.coerceIn(0f, 180f)
+        val raw = if (isCover) {
+            val rise = ((a - COVER_START_DEG) / (COVER_PEAK_DEG - COVER_START_DEG))
+                .coerceIn(0f, 1f)
+            val fall = ((COVER_END_DEG - a) / (COVER_END_DEG - COVER_HOLD_DEG))
+                .coerceIn(0f, 1f)
+            minOf(rise, fall)
+        } else {
+            val opening = ((a - EDGE_DEG) / (PEAK_DEG - EDGE_DEG)).coerceIn(0f, 1f)
+            val closing = ((180f - EDGE_DEG - a) / (180f - EDGE_DEG - PEAK_DEG))
+                .coerceIn(0f, 1f)
+            minOf(opening, closing)
+        }
+        return raw * raw * (3f - 2f * raw) // smoothstep
+    }
+
     private fun maybeAttach(display: Display) {
-        if (display.state != Display.STATE_ON) return // may have changed during the settle delay
-        if (overlays.containsKey(display.displayId)) return
-        if (targetProgress <= ATTACH_THRESHOLD) return
+        if (display.state != Display.STATE_ON) return
+        val id = display.displayId
+        if (overlays.containsKey(id)) return
+        val target = targetFor(display)
+        if (target <= ATTACH_THRESHOLD) return
         try {
             val displayContext = appContext.createDisplayContext(display)
             val wm = displayContext.getSystemService(WindowManager::class.java)
+            val isCover = isCoverScreen(display)
             val view = FoldEffectView(displayContext).apply {
                 effect = activeEffect
                 intensity = this@FoldOverlayManager.intensity
-                progress = renderedProgress
+                this.isCover = isCover
+                progress = target
             }
             val params = WindowManager.LayoutParams(
                 WindowManager.LayoutParams.MATCH_PARENT,
@@ -247,25 +261,20 @@ class FoldOverlayManager(private val appContext: Context) {
                     WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                 PixelFormat.TRANSLUCENT,
             ).apply {
-                // Draw into the cutout area: otherwise the punch-hole camera
-                // leaves an unblurred notch in the middle of the effect.
                 layoutInDisplayCutoutMode =
                     WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
             }
-            // Quantized to match pushToOverlays, so the first eased push
-            // after attach doesn't fire a redundant updateViewLayout.
             val initialRadius = if (blurSupported) {
-                quantizeRadius((renderedProgress * maxBlurRadiusPx * intensity).toInt())
-            } else {
-                0
-            }
-            if (blurSupported) {
-                params.setBlurBehindRadius(initialRadius)
-            }
+                quantizeRadius((target * maxBlurRadiusPx * intensity).toInt())
+            } else 0
+            if (blurSupported) params.setBlurBehindRadius(initialRadius)
             wm.addView(view, params)
-            overlays[display.displayId] = AttachedOverlay(wm, view, params, initialRadius)
+            overlays[id] = AttachedOverlay(
+                wm, view, params, isCover, initialRadius, target, target, 0L,
+            )
+            scheduleFrame()
         } catch (t: Throwable) {
-            Log.w(TAG, "Could not attach overlay to display ${display.displayId}", t)
+            Log.w(TAG, "Could not attach overlay to display $id", t)
         }
     }
 
@@ -279,9 +288,20 @@ class FoldOverlayManager(private val appContext: Context) {
         private const val ATTACH_THRESHOLD = 0.03f
         private const val DETACH_THRESHOLD = 0.012f
         private const val BLUR_QUANTUM_PX = 6
-        private const val BLUR_RADIUS_DP = 48
-        private const val EASE_TAU_SEC = 0.09f
+        private const val BLUR_RADIUS_DP = 56
+        private const val EASE_TAU_SEC = 0.08f
         private const val SETTLE_EPSILON = 0.001f
         private const val DISPLAY_SETTLE_DELAY_MS = 120L
+
+        private const val COVER_SHORT_EDGE_DP = 500f
+        // 外屏窗口可能极短（翻开即熄），起效角度压到 2°，5° 就冲到峰值，
+        // 保证只要铰链一开始转动，外屏立刻附上毛玻璃覆盖层。
+        private const val COVER_START_DEG = 2f
+        private const val COVER_PEAK_DEG = 5f
+        private const val COVER_HOLD_DEG = 60f
+        private const val COVER_END_DEG = 85f
+
+        private const val EDGE_DEG = 4f
+        private const val PEAK_DEG = 95f
     }
 }

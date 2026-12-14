@@ -11,7 +11,7 @@ class FadeEffect : FoldEffect {
 
     private val paint = Paint()
 
-    override fun render(canvas: Canvas, progress: Float, width: Int, height: Int, intensity: Float) {
+    override fun render(canvas: Canvas, progress: Float, width: Int, height: Int, intensity: Float, isCover: Boolean) {
         val p = FoldEffect.activeProgress(progress) ?: return
         paint.color = 0xFF000000.toInt()
         // Never fully black: a hint of the screen stays visible even mid-fold.

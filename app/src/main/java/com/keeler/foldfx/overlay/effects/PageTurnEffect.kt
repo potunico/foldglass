@@ -20,7 +20,7 @@ class PageTurnEffect : FoldEffect {
     private val pagePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val shadowPaint = Paint()
 
-    override fun render(canvas: Canvas, progress: Float, width: Int, height: Int, intensity: Float) {
+    override fun render(canvas: Canvas, progress: Float, width: Int, height: Int, intensity: Float, isCover: Boolean) {
         val p = FoldEffect.activeProgress(progress) ?: return
 
         val w = width.toFloat()
