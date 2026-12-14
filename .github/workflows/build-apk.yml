@@ -16,6 +16,9 @@ jobs:
     name: 编译调试版 APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -26,13 +29,16 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: 安装 Android SDK 命令行工具
-        uses: android-actions/setup-android@v3
-
       - name: 安装编译所需的 SDK 组件
         run: |
-          sdkmanager --install "platforms;android-35" "build-tools;35.0.0"
-          yes | sdkmanager --licenses || true
+          SDKMGR=$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | head -n 1)
+          echo "sdkmanager 路径: $SDKMGR"
+          if [ -n "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" --install "platforms;android-35" "build-tools;35.0.0" || true
+          fi
+          echo "已安装的平台:" && ls "$ANDROID_HOME/platforms" 2>/dev/null || true
+          echo "已安装的构建工具:" && ls "$ANDROID_HOME/build-tools" 2>/dev/null || true
 
       - name: 配置 Gradle 缓存
         uses: gradle/actions/setup-gradle@v4
